@@ -1,14 +1,17 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Emberlight Vale — entry program for best-open-world-game-20261224-0000 (Node 22, standard
+// library only). The game is this directory's game/ folder: plain static files a desktop browser
+// loads offline (game/index.html and its ES modules, no library and no network request). It is an
+// original 2D open-world courier tale: a procedurally generated vale with six named landmarks and
+// winding roads, a Five-Spark quest route, a courier on foot and the rideable Ember Strider,
+// day/night light, lantern-moth particles, WebAudio ambience and a waypoint map.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
+// This program copies game/ and screenshots/ to /output and writes /output/dossier.json, the
+// summary the judge reads, with the vendored make.fun library. Before writing it, it sanity-checks
+// the hand-in: exactly 3 or 4 screenshots with the cover first, an index.html present, and it
+// prints a short manifest of what was handed in.
+//
+// Serve it locally with `node serve.ts`, then open http://localhost:8080 (add ?shot=cover for the
+// staged screenshot scenes the captures use).
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
@@ -26,6 +29,17 @@ mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// Hand-in sanity check: the gate wants 3 or 4 screenshots and the dossier names the first as the
+// cover, so fail loudly here (where a human can fix it) rather than at the gate.
+const shotDir = join(out, 'screenshots');
+const shots = readdirSync(shotDir).filter((f) => /\.(png|jpe?g)$/i.test(f)).sort();
+if (shots.length < 3 || shots.length > 4) {
+  console.error(`entry check: expected 3 or 4 screenshots in screenshots/, found ${shots.length}: ${shots.join(', ')}`);
+  process.exitCode = 1;
+} else {
+  console.log(`entry: Emberlight Vale — ${shots.length} screenshots, cover: ${shots[0]}`);
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game

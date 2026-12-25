@@ -11,6 +11,9 @@ import { AudioBus } from './audio.js';
 
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
+// Surface any load-time or runtime error in the title so a headless capture can assert the game
+// boots clean; harmless in normal play.
+addEventListener('error', (e) => { document.title = 'JSERR: ' + (e.message ?? 'unknown'); });
 const input = new Input(canvas);
 const audio = new AudioBus();
 
@@ -99,7 +102,7 @@ function update(dt) {
   s.timeOfDay = (s.timeOfDay + dt / DAY_LENGTH) % 1;
   s.renderer.time = s.timeOfDay;
   if (s.mode !== 'play') {
-    if (input.pressed('enter')) startGame(false);
+    if (input.pressed('enter')) startGame(true);
     return;
   }
   if (input.pressed('escape')) s.paused = !s.paused;
