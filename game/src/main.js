@@ -185,6 +185,10 @@ requestAnimationFrame(frame);
  * headless capture shows the world as it plays. The game state is real:
  * the player really is there, the quest really is at that stage.
  */
+function syncCamera() {
+  s.camera.x = Math.max(0, Math.min(200 * TILE - VIEW_W, s.player.x - VIEW_W / 2));
+  s.camera.y = Math.max(0, Math.min(200 * TILE - VIEW_H, s.player.y - VIEW_H / 2));
+}
 const shot = params.get('shot');
 if (shot) {
   const place = (tx, ty) => { s.player.x = tx * TILE; s.player.y = ty * TILE; };
@@ -198,11 +202,16 @@ if (shot) {
   } else if (shot === 'drive') {
     s.mode = 'play';
     s.timeOfDay = 0.3;
-    s.onFoot = false; s.player.riding = true;
     s.quest.stage = 2; s.quest.delivered = ['spire', 'moonwell'];
-    place(120, 100);                          // on the road toward the deepwood
-    s.player.dir = -0.9;
-    s.hud.say('Aboard the Ember Strider on the high road to Cinderroot.');
+    // stage the parked Ember Strider beside the courier on an open road tile
+    let rt = null;
+    outer: for (let ty = 90; ty < 140; ty++) for (let tx = 110; tx < 160; tx++)
+      if (s.world.roadSet.has(ty * 200 + tx)) { rt = [tx, ty]; break outer; }
+    if (rt) place(rt[0], rt[1]);
+    s.onFoot = true; s.player.riding = false;
+    s.player.dir = 0;
+    s.strider.x = s.player.x + 44; s.strider.y = s.player.y - 6; s.strider.dir = -1.2;
+    s.hud.say('The Ember Strider waits at the roadside \u2014 press E to mount and take the high road.');
   } else if (shot === 'map') {
     s.mode = 'play';
     s.timeOfDay = 0.25;
@@ -213,12 +222,16 @@ if (shot) {
   } else if (shot === 'night') {
     s.mode = 'play';
     s.timeOfDay = 0.72;                       // lantern-moth night
-    place(104, 88);                           // at Cinderroot Deepwood
+    place(107, 92);                           // beside the Mother Cedar in Cinderroot
     s.quest.stage = 3; s.quest.delivered = ['spire', 'moonwell', 'cinderroot'];
     s.hud.say('Lantern-moths rise in Cinderroot. The Grove spark is lit.');
   }
   if (params.has('stage')) s.mode = 'title';
+  syncCamera();
   // signal readiness for the capture harness after a settle delay
   window.__shotReady = false;
-  setTimeout(() => { window.__shotReady = true; }, 900);
+  setTimeout(() => {
+    window.__shotReady = true;
+    document.title = JSON.stringify({ cx: Math.round(s.camera.x), cy: Math.round(s.camera.y), px: Math.round(s.player.x), py: Math.round(s.player.y) });
+  }, 900);
 }

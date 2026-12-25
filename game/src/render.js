@@ -57,7 +57,32 @@ export class Renderer {
     drawParticles(ctx, s, camX, camY);
 
     applyDayNight(ctx, this.time, camX, camY, s.tNow);
+    if (this.time > 0.6) drawLanternHalo(ctx, s, camX, camY);
+    drawVignette(ctx);
   }
+}
+
+/** The courier's lantern pushes back the dark: a warm halo drawn after the night tint. */
+function drawLanternHalo(ctx, s, camX, camY) {
+  const x = s.player.x - camX, y = s.player.y - camY - 4;
+  const k = Math.min(1, (s.timeOfDay - 0.6) / 0.2);
+  const g = ctx.createRadialGradient(x, y, 8, x, y, 200);
+  g.addColorStop(0, `rgba(255,196,110,${0.42 * k})`);
+  g.addColorStop(0.4, `rgba(255,170,80,${0.16 * k})`);
+  g.addColorStop(1, 'rgba(255,150,60,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(x - 200, y - 200, 400, 400);
+}
+
+/** Soft corner vignette so the frame reads like a painted scene. */
+function drawVignette(ctx) {
+  if (!Renderer.vg) {
+    const vg = Renderer.vg = ctx.createRadialGradient(VIEW_W / 2, VIEW_H / 2, VIEW_H * 0.55, VIEW_W / 2, VIEW_H / 2, VIEW_H * 1.05);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(10,8,18,0.38)');
+  }
+  ctx.fillStyle = Renderer.vg;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
 }
 
 /* ---------------- terrain painting ---------------- */
@@ -75,23 +100,46 @@ function paintChunk(g, world, tx0, ty0) {
       g.fillRect(px, py, TILE, TILE);
       // soft per-tile mottling
       if (h > 0.85) { g.fillStyle = 'rgba(255,255,255,0.05)'; g.fillRect(px + 4, py + 4, TILE - 8, TILE - 8); }
-      if (isRoad(world, tx, ty)) { paintRoad(g, px, py, world, tx, ty); continue; }
+      if (isRoad(world, tx, ty)) continue; // roads are stroked as smooth paths below
       paintDetail(g, b, px, py, tx, ty, world);
     }
   }
+  strokeRoads(g, world, tx0, ty0);
 }
 
 function isRoad(world, tx, ty) {
   return world.roadSet && world.roadSet.has(ty * MAP_W + tx);
 }
 
-function paintRoad(g, px, py, world, tx, ty) {
-  g.fillStyle = '#b09a6d';
-  g.fillRect(px + 2, py + 2, TILE - 4, TILE - 4);
-  const h = tileHash(tx, ty, 4, world.seed);
-  g.fillStyle = 'rgba(90,74,48,0.35)';
-  if (h > 0.5) g.fillRect(px + 6, py + TILE - 10, 10, 4);
-  if (h < 0.4) g.fillRect(px + TILE - 14, py + 5, 8, 3);
+/** Stroke the road tiles of this chunk as one smooth path, not blocky tiles. */
+function strokeRoads(g, world, tx0, ty0) {
+  const pts = [];
+  for (let ty = ty0; ty < ty0 + CHUNK; ty++)
+    for (let tx = tx0; tx < tx0 + CHUNK; tx++)
+      if (tx < MAP_W && ty < MAP_H && isRoad(world, tx, ty)) pts.push([tx, ty]);
+  if (!pts.length) return;
+  const set = new Set(pts.map(([x, y]) => y * MAP_W + x));
+  g.save();
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = '#a8915f'; g.lineWidth = 22;
+  g.beginPath();
+  for (const [x, y] of pts) {
+    for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
+      if (set.has((y + dy) * MAP_W + (x + dx))) {
+        g.moveTo((x - tx0) * TILE + TILE / 2, (y - ty0) * TILE + TILE / 2);
+        g.lineTo((x + dx - tx0) * TILE + TILE / 2, (y + dy - ty0) * TILE + TILE / 2);
+      }
+    }
+  }
+  g.stroke();
+  g.strokeStyle = '#c7ad7c'; g.lineWidth = 16; g.stroke();
+  // worn wheel-track marks
+  g.fillStyle = 'rgba(122,100,64,0.5)';
+  for (const [x, y] of pts) {
+    const h = tileHash(x, y, 6, world.seed);
+    if (h > 0.4) g.fillRect((x - tx0) * TILE + 8, (y - ty0) * TILE + TILE / 2 - 1, 4, 3);
+  }
+  g.restore();
 }
 
 function paintDetail(g, b, px, py, tx, ty, world) {
@@ -169,8 +217,8 @@ function applyDayNight(ctx, timeOfDay, camX, camY, t) {
   else if (timeOfDay > 0.92) { overlay = '#2a1a3e'; alpha = 0.28 - (1 - timeOfDay) * 3.5; }
   else if (timeOfDay > 0.62 && timeOfDay <= 0.92) {
     const k = (timeOfDay - 0.62) / 0.30;
-    overlay = k > 0.75 ? '#141433' : '#351a2c';
-    alpha = Math.min(0.55, k * 0.62);
+    overlay = k > 0.75 ? '#0c1030' : '#1c1440';
+    alpha = Math.min(0.72, 0.15 + k * 0.6);
   }
   if (overlay && alpha > 0.01) {
     ctx.save();
@@ -184,7 +232,8 @@ function applyDayNight(ctx, timeOfDay, camX, camY, t) {
 /* ---------------- sprites ---------------- */
 
 function drawPlayer(ctx, p, camX, camY, t) {
-  const x = p.x - camX, y = p.y - camY;
+  const sit = p.riding ? 13 : 0; // sit up on the strider so the vehicle shows beneath
+  const x = p.x - camX, y = p.y - camY - sit;
   const bob = Math.sin(p.stepPhase * 2) * 2;
   // shadow
   ctx.fillStyle = 'rgba(0,0,0,0.28)';
@@ -213,16 +262,22 @@ function drawStrider(ctx, v, camX, camY) {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(v.dir + Math.PI / 2);
+  ctx.scale(1.35, 1.35);
   ctx.fillStyle = 'rgba(0,0,0,0.25)';
   ctx.beginPath(); ctx.ellipse(0, 4, 16, 8, 0, 0, 7); ctx.fill();
   ctx.fillStyle = '#b45a2a';
   ctx.beginPath(); ctx.ellipse(0, 0, 10, 16, 0, 0, 7); ctx.fill();
   ctx.fillStyle = '#7d3a17';
   ctx.fillRect(-9, 8, 18, 4);
-  ctx.fillStyle = '#e8a13c';
-  ctx.fillRect(-4, -14, 8, 8); // head lamp
   ctx.fillStyle = '#2b2b2b';
   ctx.fillRect(-11, -6, 4, 14); ctx.fillRect(7, -6, 4, 14); // legs
+  ctx.fillStyle = '#e8a13c';
+  ctx.beginPath(); ctx.arc(0, -14, 5, 0, 7); ctx.fill(); // head lamp
+  ctx.fillStyle = 'rgba(255,180,80,0.3)';
+  ctx.beginPath(); ctx.arc(0, -14, 12, 0, 7); ctx.fill();
+  // seat rug
+  ctx.fillStyle = '#d8c49a';
+  ctx.fillRect(-5, -4, 10, 10);
   ctx.restore();
 }
 
