@@ -1,124 +1,137 @@
-// The game's rules and state, with no drawing and no browser in it: the player's paddle, the
-// pool of falling blocks and coins, spawning, collisions, score, lives and level. step() advances
-// one fixed step and returns what happened as bit flags, so the caller can react without the
-// world knowing about screens or sound. Nothing here allocates after createWorld returns.
-import { BLOCK, COIN, FIELD, LEVEL, LIVES, PLAYER, POOL_SIZE } from './config.js';
+// Emberlight Vale — the world: procedural terrain, named landmarks, settlements and roads.
+import { MAP_W, MAP_H, B, TILE } from './config.js';
+import { fbm, hash2 } from './noise.js';
 
-export const KIND_BLOCK = 0;
-export const KIND_COIN = 1;
+export const LANDMARKS = [
+  { id: 'hearthfall', name: 'Hearthfall Village', kind: 'town', x: 100, y: 150, blurb: 'Home of the Great Lantern.' },
+  { id: 'spire',      name: 'The Lumen Spire',    kind: 'tower', x: 48,  y: 42,  blurb: 'An old light tower on the high moor.' },
+  { id: 'moonwell',   name: 'Moonwell Shrine',    kind: 'shrine', x: 158, y: 60,  blurb: 'A ring of quiet water and carved stones.' },
+  { id: 'beacon',     name: 'Ember Beacon',       kind: 'beacon', x: 168, y: 142, blurb: 'A cliff-fire that once guided carts home.' },
+  { id: 'wayfarer',   name: "Wayfarer's Stones",  kind: 'stones', x: 38,  y: 138, blurb: 'Standing stones marked with travel runes.' },
+  { id: 'cinderroot', name: 'Cinderroot Deepwood', kind: 'grove', x: 104, y: 88,  blurb: 'A dark old wood where lantern-moths gather.' },
+];
 
-export const EVENT_HIT = 1;
-export const EVENT_COIN = 2;
-export const EVENT_OVER = 4;
+// The route: the lantern's five sparks, in visiting order.
+export const ROUTE = ['spire', 'moonwell', 'cinderroot', 'beacon', 'wayfarer'];
 
-function overlaps(a, b) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+/** Generate the full world for a seed. Returns {biomes, height, landmarks, roads}. */
+export function generateWorld(seed) {
+  const n = MAP_W * MAP_H;
+  const biomes = new Uint8Array(n);
+  const height = new Float32Array(n);
+
+  for (let y = 0; y < MAP_H; y++) {
+    for (let x = 0; x < MAP_W; x++) {
+      const i = y * MAP_W + x;
+      // Continental shape: radial falloff from map centre makes coasts + a central vale.
+      const dx = (x / MAP_W - 0.5) * 2, dy = (y / MAP_H - 0.5) * 2;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      const base = fbm(x / 34, y / 34, seed, 5);
+      const ridged = 1 - Math.abs(fbm(x / 60, y / 60, seed + 77, 3) * 2 - 1);
+      let h = base * 0.85 + ridged * 0.15 - Math.pow(d, 2.6) * 0.55;
+      height[i] = h;
+      // moisture decides grass vs forest vs meadow
+      const wet = fbm(x / 44, y / 44, seed + 303, 3);
+      let b;
+      if (h < 0.14) b = B.DEEP;
+      else if (h < 0.21) b = B.WATER;
+      else if (h < 0.245) b = B.SAND;
+      else if (h < 0.62) {
+        if (wet > 0.62) b = B.FOREST;
+        else if (wet > 0.52) b = B.PINE;
+        else if (wet > 0.40) b = B.MEADOW;
+        else b = B.GRASS;
+      }
+      else if (h < 0.72) b = B.ROCK;
+      else b = B.SNOW;
+      biomes[i] = b;
+    }
+  }
+
+  // Carve the landmarks into suitable ground and keep a flat hearth around the village.
+  for (const lm of LANDMARKS) stampClearing(biomes, lm, seed);
+  stampVillage(biomes, LANDMARKS[0], seed);
+
+  // Roads: winding walkable paths from the village to each landmark.
+  const roads = [];
+  for (const lm of LANDMARKS.slice(1)) {
+    const path = carveRoad(biomes, LANDMARKS[0], lm);
+    roads.push(path);
+  }
+  // A ring road joining the far landmarks so driving feels connected.
+  roads.push(carveRoad(biomes, LANDMARKS[1], LANDMARKS[2]));
+  roads.push(carveRoad(biomes, LANDMARKS[2], LANDMARKS[3]));
+  roads.push(carveRoad(biomes, LANDMARKS[3], LANDMARKS[4]));
+  roads.push(carveRoad(biomes, LANDMARKS[4], LANDMARKS[1]));
+
+  return { biomes, height, landmarks: LANDMARKS, roads, seed };
 }
 
-export function createWorld(random) {
-  const player = { x: 0, y: FIELD.groundY - PLAYER.height, width: PLAYER.width, height: PLAYER.height, invulnerable: 0 };
-  const items = [];
-  for (let index = 0; index < POOL_SIZE; index += 1) {
-    items.push({ active: false, kind: KIND_BLOCK, x: 0, y: 0, width: 0, height: 0, speed: 0 });
-  }
-  const state = { player, items, score: 0, lives: LIVES, level: 1, elapsed: 0, blockTimer: 0, coinTimer: 0 };
-
-  function reset() {
-    player.x = (FIELD.width - player.width) / 2;
-    player.invulnerable = 0;
-    for (const item of items) item.active = false;
-    state.score = 0;
-    state.lives = LIVES;
-    state.level = 1;
-    state.elapsed = 0;
-    state.blockTimer = BLOCK.interval;
-    state.coinTimer = COIN.interval;
-  }
-
-  function freeItem() {
-    for (let index = 0; index < items.length; index += 1) if (!items[index].active) return items[index];
-    return null;
-  }
-
-  function spawnBlock() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_BLOCK;
-    item.width = BLOCK.minWidth + random() * (BLOCK.maxWidth - BLOCK.minWidth);
-    item.height = BLOCK.height;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = BLOCK.speed + BLOCK.speedPerLevel * (state.level - 1) + random() * BLOCK.speedJitter;
-  }
-
-  function spawnCoin() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_COIN;
-    item.width = COIN.size;
-    item.height = COIN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = COIN.speed + COIN.speedPerLevel * (state.level - 1);
-  }
-
-  function blockInterval() {
-    return Math.max(BLOCK.minInterval, BLOCK.interval * BLOCK.intervalScale ** (state.level - 1));
-  }
-
-  /**
-   * One fixed step. `direction` is -1, 0 or 1 (left, still, right). With `harmless` set (the title
-   * screen's backdrop) things fall but nothing touches the player and nothing scores.
-   */
-  function step(dt, direction, harmless) {
-    let events = 0;
-    state.elapsed += dt;
-    state.level = Math.min(LEVEL.max, 1 + Math.floor(state.elapsed / LEVEL.seconds));
-
-    player.x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * dt));
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-
-    state.blockTimer -= dt;
-    if (state.blockTimer <= 0) {
-      spawnBlock();
-      state.blockTimer += blockInterval();
-    }
-    state.coinTimer -= dt;
-    if (state.coinTimer <= 0) {
-      spawnCoin();
-      state.coinTimer += COIN.interval + random() * COIN.intervalJitter;
-    }
-
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      item.y += item.speed * dt;
-      if (item.y > FIELD.groundY) {
-        item.active = false;
-        if (item.kind === KIND_BLOCK && !harmless) state.score += BLOCK.dodgePoints;
-        continue;
-      }
-      if (harmless || !overlaps(item, player)) continue;
-      if (item.kind === KIND_COIN) {
-        item.active = false;
-        state.score += COIN.points;
-        events |= EVENT_COIN;
-      } else if (player.invulnerable === 0) {
-        item.active = false;
-        state.lives -= 1;
-        player.invulnerable = PLAYER.invulnerable;
-        events |= EVENT_HIT;
-        if (state.lives === 0) {
-          events |= EVENT_OVER;
-          break;
-        }
+/** Flatten a biome clearing at a landmark so it is visible and standable. */
+function stampClearing(biomes, lm, seed) {
+  const r = lm.kind === 'grove' ? 9 : 6;
+  for (let y = lm.y - r; y <= lm.y + r; y++) {
+    for (let x = lm.x - r; x <= lm.x + r; x++) {
+      if (x < 1 || y < 1 || x >= MAP_W - 1 || y >= MAP_H - 1) continue;
+      const dist = Math.hypot(x - lm.x, y - lm.y);
+      if (dist <= r) {
+        const wantRock = (lm.kind === 'tower' || lm.kind === 'beacon') && dist > 2;
+        biomes[y * MAP_W + x] = wantRock ? B.ROCK : (lm.kind === 'grove' ? B.PINE : B.MEADOW);
       }
     }
-    return events;
   }
-
-  reset();
-  return { state, reset, step };
 }
+
+/** Stamp the village: meadow floor, well plaza, hut ring. */
+function stampVillage(biomes, v, seed) {
+  for (let y = v.y - 10; y <= v.y + 10; y++) {
+    for (let x = v.x - 10; x <= v.x + 10; x++) {
+      if (x < 1 || y < 1 || x >= MAP_W - 1 || y >= MAP_H - 1) continue;
+      biomes[y * MAP_W + x] = B.MEADOW;
+    }
+  }
+  // plaza
+  for (let y = v.y - 3; y <= v.y + 3; y++)
+    for (let x = v.x - 3; x <= v.x + 3; x++) biomes[y * MAP_W + x] = B.SAND;
+}
+
+/** Walkable-carve a winding road between two points, preferring easy terrain. */
+function carveRoad(biomes, a, b) {
+  const path = [];
+  let x = a.x, y = a.y;
+  let guard = 0;
+  while ((x !== b.x || y !== b.y) && guard++ < 4000) {
+    path.push([x, y]);
+    const i = y * MAP_W + x;
+    // step toward target with slight sine wander for a natural curve
+    const t = Math.atan2(b.y - y, b.x - x);
+    const wobble = Math.sin(guard / 9) * 0.7;
+    const ang = t + wobble * 0.35;
+    let nx = x + Math.round(Math.cos(ang)), ny = y + Math.round(Math.sin(ang));
+    if (Math.abs(nx - x) + Math.abs(ny - y) === 0) { // straight fallback
+      nx = x + Math.sign(b.x - x) || x; ny = y + Math.sign(b.y - y);
+    }
+    // never step into deep water: nudge along the shore
+    const ni = ny * MAP_W + nx;
+    if (biomes[ni] === B.DEEP) {
+      if (biomes[y * MAP_W + nx] !== B.DEEP) ny = y;
+      else nx = x;
+    }
+    if (biomes[ny * MAP_W + nx] === B.DEEP) break;
+    x = Math.max(1, Math.min(MAP_W - 2, nx));
+    y = Math.max(1, Math.min(MAP_H - 2, ny));
+    biomes[y * MAP_W + x] = B.SAND; // road tile
+  }
+  path.push([b.x, b.y]);
+  return path;
+}
+
+/** Terrain at a world-pixel position. */
+export function biomeAtPx(world, px, py) {
+  const tx = Math.floor(px / TILE), ty = Math.floor(py / TILE);
+  if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return B.DEEP;
+  return world.biomes[ty * MAP_W + tx];
+}
+
+/** Deterministic scatter property for a tile (used for trees, rocks, flowers). */
+export function tileHash(x, y, k, seed) { return hash2(x * 3 + k, y * 5 + k * 7, seed + 999); }

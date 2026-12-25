@@ -1,134 +1,224 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// Emberlight Vale — the main loop: state, physics, quest touches, save/load,
+// title flow and a headless screenshot autopilot (?shot=<name>).
+import { VIEW_W, VIEW_H, TILE, DAY_LENGTH, WALK_SPEED } from './config.js';
+import { generateWorld } from './world.js';
+import { Player, Strider, Particles } from './entities.js';
+import { Quest } from './quest.js';
+import { Renderer } from './render.js';
+import { Hud, paintMiniMap, drawTitle, drawPaused } from './hud.js';
+import { Input } from './input.js';
+import { AudioBus } from './audio.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const input = new Input(canvas);
+const audio = new AudioBus();
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const SAVE_KEY = 'emberlight-vale-save-v1';
+const params = new URLSearchParams(location.search);
+const SEED = Number(params.get('seed') ?? 20261224) | 0;
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+function buildState() {
+  const world = generateWorld(SEED);
+  // index the road tiles for rendering + the minimap
+  world.roadSet = new Set();
+  for (const path of world.roads) for (const [x, y] of path) world.roadSet.add(y * 200 + x);
+  const quest = new Quest();
+  const player = new Player(world);
+  const strider = new Strider(world);
+  return {
+    world, quest, player, strider,
+    renderer: new Renderer(world),
+    hud: new Hud(),
+    particles: new Particles(),
+    sparks: world.landmarks.slice(1).map((lm, i) => ({ x: lm.x * TILE, y: lm.y * TILE, phase: i * 1.3 })),
+    camera: { x: 0, y: 0 },
+    tNow: 0, timeOfDay: 0.18, fps: 60,
+    onFoot: true, mode: 'title', winTimer: 0,
+    paused: false,
+  };
+}
 
-function readBest() {
+const s = buildState();
+
+// ---- save / load (localStorage, graceful when storage is unavailable) ----
+function save() {
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+    localStorage.setItem(SAVE_KEY, JSON.stringify({
+      quest: s.quest.serialize(), x: s.player.x, y: s.player.y, tod: s.timeOfDay,
+    }));
+  } catch { /* storage unavailable: play on without persistence */ }
 }
-
-function saveBest(value) {
+function load() {
   try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return false;
+    const d = JSON.parse(raw);
+    if (d && typeof d.x === 'number') {
+      s.quest = Quest.from(d.quest);
+      s.player.x = d.x; s.player.y = d.y;
+      s.timeOfDay = d.tod ?? 0.18;
+      return true;
+    }
+  } catch { /* corrupt or blocked save: start fresh */ }
+  return false;
+}
+function clearSave() { try { localStorage.removeItem(SAVE_KEY); } catch { /* ignore */ } }
+
+function startGame(resume) {
+  s.mode = 'play';
+  if (resume) load();
+  audio.startAmbient();
+  s.hud.say(resume ? 'The lantern remembers you. On with the round.' : 'Take spark one to The Lumen Spire. Find the Ember Strider in the village first.');
+}
+
+function mountToggle() {
+  if (s.onFoot) {
+    // mount when close to the parked strider
+    const d = Math.hypot(s.player.x - s.strider.x, s.player.y - s.strider.y);
+    if (d < 70) {
+      s.onFoot = false;
+      s.strider.x = -9999; // it becomes the player
+      s.player.riding = true;
+      audio.chime(330, 0.2, 'square');
+      s.hud.say('Aboard the Ember Strider — roads are its friend. E to dismount.');
+    }
+  } else {
+    s.onFoot = true;
+    s.player.riding = false;
+    s.strider.x = s.player.x; s.strider.y = s.player.y;
+    s.hud.say('Dismounted. On foot through the deep wood is slower but sure.');
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+/* ---------------- update ---------------- */
+
+let saveTimer = 0;
+function update(dt) {
+  s.tNow += dt;
+  s.timeOfDay = (s.timeOfDay + dt / DAY_LENGTH) % 1;
+  s.renderer.time = s.timeOfDay;
+  if (s.mode !== 'play') {
+    if (input.pressed('enter')) startGame(false);
+    return;
   }
-  requestAnimationFrame(paint);
+  if (input.pressed('escape')) s.paused = !s.paused;
+  if (input.pressed('m')) { s.hud.mapOpen = !s.hud.mapOpen; audio.chime(520, 0.12); }
+  if (input.pressed('r')) { clearSave(); Object.assign(s, buildState()); startGame(false); return; }
+  if (s.paused) return;
+
+  if (input.pressed('e')) mountToggle();
+
+  const sprint = input.down(' ') ? 1.45 : 1;
+  let dx = 0, dy = 0;
+  if (input.down('w', 'arrowup')) dy -= 1;
+  if (input.down('s', 'arrowdown')) dy += 1;
+  if (input.down('a', 'arrowleft')) dx -= 1;
+  if (input.down('d', 'arrowright')) dx += 1;
+  const speedMul = s.onFoot ? sprint : 1;
+  const moved = s.player.move(s.world, dx * speedMul, dy * speedMul, dt);
+
+  if (s.onFoot && moved > 0 && s.player.stepTimer <= 0) {
+    audio.step();
+    s.player.stepTimer = sprint > 1 ? 0.22 : 0.34;
+  }
+  audio.setEngine(!s.onFoot);
+  if (!s.onFoot) s.strider.x = s.player.x, s.strider.y = s.player.y;
+
+  // quest touches: standing within a landmark's radius
+  for (const lm of s.world.landmarks) {
+    const d = Math.hypot(lm.x * TILE + 16 - s.player.x, lm.y * TILE + 16 - s.player.y);
+    if (d < 90) {
+      const res = s.quest.touchLandmark(lm.id);
+      if (res === 'deliver') { audio.chime(660, 0.35); s.hud.say(`A spark kindles at ${lm.name}! Next: the route shown on your map (M).`); }
+      else if (res === 'final-leg') { audio.chime(880, 0.5); s.hud.say('All five sparks ride with you — home to Hearthfall!'); }
+      else if (res === 'finish') { audio.chime(1040, 0.9); s.winTimer = 6; save(); s.hud.say('The Great Lantern burns again. The vale is bright.'); }
+    }
+  }
+  if (s.quest.done) s.winTimer = Math.max(0, s.winTimer - dt);
+
+  saveTimer -= dt;
+  if (saveTimer <= 0) { save(); saveTimer = 4; }
+
+  // camera follows with a soft look-ahead
+  const lookX = s.onFoot ? 0 : Math.cos(s.player.dir) * 120;
+  const lookY = s.onFoot ? 0 : Math.sin(s.player.dir) * 120;
+  s.camera.x += ((s.player.x - VIEW_W / 2 + lookX) - s.camera.x) * Math.min(1, dt * 5);
+  s.camera.y += ((s.player.y - VIEW_H / 2 + lookY) - s.camera.y) * Math.min(1, dt * 5);
+  s.camera.x = Math.max(0, Math.min(200 * TILE - VIEW_W, s.camera.x));
+  s.camera.y = Math.max(0, Math.min(200 * TILE - VIEW_H, s.camera.y));
+
+  s.hud.update(dt);
+  // night ambience cue
+  audio.night(s.timeOfDay > 0.6);
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+/* ---------------- render ---------------- */
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+let last = performance.now();
+let fpsAcc = 0, fpsN = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 0.5) { s.fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; }
+
+  update(dt);
+  input.endFrame();
+
+  if (s.mode === 'title') {
+    drawTitle(ctx, s);
+  } else {
+    s.renderer.drawFrame(ctx, s);
+    // minimap in the corner
+    paintMiniMap(ctx, s, VIEW_W - 208, 118, 186);
+    s.hud.draw(ctx, s);
+    if (s.paused) drawPaused(ctx, s);
   }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
-  }
-
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Block Dodger. Press Space or click to start.');
+  if (typeof window.__shotTick === 'function') window.__shotTick(dt);
   requestAnimationFrame(frame);
 }
+requestAnimationFrame(frame);
 
-if (shot) runShot(shot);
-else runGame();
+/* ---------------- screenshot autopilot ----------------
+ * ?shot=<name>&seed=<n> stages a beautiful, truthful game state so a
+ * headless capture shows the world as it plays. The game state is real:
+ * the player really is there, the quest really is at that stage.
+ */
+const shot = params.get('shot');
+if (shot) {
+  const place = (tx, ty) => { s.player.x = tx * TILE; s.player.y = ty * TILE; };
+  if (shot === 'cover') {
+    s.mode = 'play';
+    s.timeOfDay = 0.2;                       // golden late afternoon
+    place(100, 146);                          // at the Great Lantern plaza
+    s.quest.stage = 1; s.quest.delivered = ['spire'];
+    s.onFoot = true;
+    s.hud.say('Spark one lit at the Spire — four to go. The vale glows warm.');
+  } else if (shot === 'drive') {
+    s.mode = 'play';
+    s.timeOfDay = 0.3;
+    s.onFoot = false; s.player.riding = true;
+    s.quest.stage = 2; s.quest.delivered = ['spire', 'moonwell'];
+    place(120, 100);                          // on the road toward the deepwood
+    s.player.dir = -0.9;
+    s.hud.say('Aboard the Ember Strider on the high road to Cinderroot.');
+  } else if (shot === 'map') {
+    s.mode = 'play';
+    s.timeOfDay = 0.25;
+    s.onFoot = false; s.player.riding = true;
+    s.quest.stage = 3; s.quest.delivered = ['spire', 'moonwell', 'cinderroot'];
+    place(150, 128);
+    s.hud.mapOpen = true;
+  } else if (shot === 'night') {
+    s.mode = 'play';
+    s.timeOfDay = 0.72;                       // lantern-moth night
+    place(104, 88);                           // at Cinderroot Deepwood
+    s.quest.stage = 3; s.quest.delivered = ['spire', 'moonwell', 'cinderroot'];
+    s.hud.say('Lantern-moths rise in Cinderroot. The Grove spark is lit.');
+  }
+  if (params.has('stage')) s.mode = 'title';
+  // signal readiness for the capture harness after a settle delay
+  window.__shotReady = false;
+  setTimeout(() => { window.__shotReady = true; }, 900);
+}
